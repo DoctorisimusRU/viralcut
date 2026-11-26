@@ -24,15 +24,15 @@ from ._version import __version__
 from .config import DATA_DIR
 
 STATE_FILE = DATA_DIR / "update.json"
-DEFAULT_API = "https://api.github.com/repos/vanwild11/viralcut/releases/latest"
-RELEASES_PAGE = "https://github.com/vanwild11/viralcut/releases/latest"
+DEFAULT_API = "https://api.github.com/repos/DoctorisimusRU/viralcut/releases/latest"
+RELEASES_PAGE = "https://github.com/DoctorisimusRU/viralcut/releases/latest"
 # Проверяем не чаще, чем раз в 6 часов; форс-запрос — по кнопке.
 TTL_SECONDS = float(os.environ.get("VIRALCUT_UPDATE_TTL", str(6 * 3600)))
 TIMEOUT_SECONDS = 5.0
 
 _CHECKING = threading.Lock()
 
-_VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+.*)?$")
+_VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?(?:\+.*)?$")
 
 
 def _env_enabled() -> bool:
@@ -41,13 +41,13 @@ def _env_enabled() -> bool:
 
 
 def parse_version(value: Any) -> tuple:
-    """`v1.2.3` → (1, 2, 3, 1); пререлиз сравнивается меньше стабильной версии."""
+    """Сравнивает номера версий, включая дополнительный номер сборки форка."""
     text = str(value or "").strip().lstrip("vV")
     match = _VERSION_RE.match(text)
     if not match:
         return ()
-    major, minor, patch, suffix = match.groups()
-    return (int(major), int(minor), int(patch), 0 if suffix else 1, suffix or "")
+    major, minor, patch, revision, suffix = match.groups()
+    return (int(major), int(minor), int(patch), int(revision or 0), 0 if suffix else 1, suffix or "")
 
 
 def is_newer(candidate: Any, current: Any = None) -> bool:
@@ -147,7 +147,7 @@ def check(force: bool = False) -> Dict[str, Any]:
             prerelease = bool(release.get("prerelease"))
             draft = bool(release.get("draft"))
             parsed_current = parse_version(__version__)
-            current_is_pre = bool(parsed_current) and parsed_current[3] == 0
+            current_is_pre = bool(parsed_current) and parsed_current[4] == 0
             state.update({
                 "checked_at": time.time(),
                 "latest": None if (draft or (prerelease and not current_is_pre)) else tag or None,
