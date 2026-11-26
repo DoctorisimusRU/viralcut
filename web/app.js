@@ -957,7 +957,7 @@ function clipsGridHTML() {
     return `<div class="empty-clips">Клипы появятся здесь, как только будет найден первый момент…</div>`;
   }
   const cards = clips.map((c) => {
-    const dur = Math.max(0, (c.end || 0) - (c.start || 0));
+    const dur = c.settings?.composition_duration ?? Math.max(0, (c.end || 0) - (c.start || 0));
     const score = Math.round((c.score || 0) * 100);
     const p = project.id;
     const url = `/media/${p}/clips/clip_${String(c.idx + 1).padStart(2, "0")}.mp4?v=${Math.round(c.updated_at || 0)}`;
@@ -1827,7 +1827,7 @@ function openEditor(clipId) {
   if (!clip) return;
   const project = state.detail.project;
   const liveDur = (project.meta && project.meta.live_duration) || 0;
-  const maxT = Math.max(1, (project.duration || liveDur || clip.end) - 0.2);
+  const maxT = Math.max(1, clip.end, (project.duration || liveDur || clip.end) - 0.2);
   const s = clip.settings || {};
   const accent = s.accent || "yellow";
   const fontKey = s.sub_font || "montserrat";
@@ -1903,6 +1903,31 @@ function openEditor(clipId) {
               </select>
             </div>
           </section>
+          ${!s.segments ? `
+            <section class="form-card form-stack">
+              <h4>Вставка видео</h4>
+              <label class="toggle"><input type="checkbox" id="edInsert" ${s.composition_insert ? "checked" : ""}/><span class="track"></span><span>Добавить отрезок из своего файла</span></label>
+              <div class="field">
+                <label for="edInsertFile">${s.composition_insert ? `Файл: ${esc(s.composition_insert.name)}` : "Файл для вставки"}</label>
+                <input type="file" id="edInsertFile" accept="video/*,.mkv,.mts,.m2ts" />
+              </div>
+              <div class="row2">
+                <div class="field"><label for="edInsertStart">Начало отрезка, с</label><input type="number" id="edInsertStart" min="0" step="0.1" value="${s.composition_insert?.start ?? 0}" /></div>
+                <div class="field"><label for="edInsertEnd">Конец отрезка, с</label><input type="number" id="edInsertEnd" min="0.1" step="0.1" value="${s.composition_insert?.end ?? ""}" /></div>
+              </div>
+              <div class="field"><label for="edInsertAt">Вставить на секунде клипа</label><input type="number" id="edInsertAt" min="0" step="0.1" value="${s.composition_insert?.at ?? 0}" /></div>
+              <small class="form-hint">Точка отсчитывается от начала клипа после вырезания пауз. Вставка увеличивает длительность клипа.</small>
+            </section>
+            <section class="form-card form-stack">
+              <h4>Видео снизу</h4>
+              <label class="toggle"><input type="checkbox" id="edLower" ${s.composition_lower ? "checked" : ""}/><span class="track"></span><span>Разделить кадр на верх и низ</span></label>
+              <div class="field">
+                <label for="edLowerFile">${s.composition_lower ? `Файл: ${esc(s.composition_lower.name)}` : "Файл для нижней области"}</label>
+                <input type="file" id="edLowerFile" accept="video/*,.mkv,.mts,.m2ts" />
+              </div>
+              <div class="field"><label for="edLowerPercent">Высота нижней области, %</label><input type="number" id="edLowerPercent" min="20" max="60" step="1" value="${s.composition_lower?.percent ?? 38}" /></div>
+              <small class="form-hint">Верхнее видео и субтитры остаются сверху. Нижний ролик повторяется без звука.</small>
+            </section>` : ""}
         </div>
         <div class="form-stack">
           <section class="form-card form-stack">
@@ -1997,6 +2022,31 @@ function openEditor(clipId) {
   const start = $("#edStart"), end = $("#edEnd");
   const startNum = $("#edStartNum"), endNum = $("#edEndNum");
   const video = $("#edVideo");
+  const insertFile = $("#edInsertFile");
+  const lowerFile = $("#edLowerFile");
+  insertFile?.addEventListener("change", () => {
+    const file = insertFile.files[0];
+    if (!file) return;
+    $("#edInsert").checked = true;
+    const segmentStart = $("#edInsertStart");
+    const segmentEnd = $("#edInsertEnd");
+    segmentStart.value = "0";
+    segmentEnd.value = "";
+    const metadata = document.createElement("video");
+    const url = URL.createObjectURL(file);
+    metadata.preload = "metadata";
+    metadata.addEventListener("loadedmetadata", () => {
+      if (insertFile.files[0] === file && !segmentEnd.value && Number.isFinite(metadata.duration)) {
+        segmentEnd.value = (Math.floor(metadata.duration * 10) / 10).toString();
+      }
+      URL.revokeObjectURL(url);
+    }, { once: true });
+    metadata.addEventListener("error", () => URL.revokeObjectURL(url), { once: true });
+    metadata.src = url;
+  });
+  lowerFile?.addEventListener("change", () => {
+    if (lowerFile.files[0]) $("#edLower").checked = true;
+  });
 
   const syncNumbers = () => {
     startNum.value = Number(start.value).toFixed(1);
@@ -2043,7 +2093,22 @@ function openEditor(clipId) {
       sub_speed: ($("#edSpeed .active") || {}).dataset?.val || "calm"
     };
     try {
-      await api(`/api/clips/${clip.id}/rerender`, { method: "POST", body: JSON.stringify(payload) });
+      const insertEnabled = $("#edInsert")?.checked;
+      const lowerEnabled = $("#edLower")?.checked;
+      if (insertEnabled || lowerEnabled || s.composition_insert || s.composition_lower) {
+        const number = (selector) => $(selector).valueAsNumber;
+        payload.insert = insertEnabled ? {
+          at: number("#edInsertAt"), start: number("#edInsertStart"), end: number("#edInsertEnd")
+        } : null;
+        payload.lower = lowerEnabled ? { percent: number("#edLowerPercent") } : null;
+        const form = new FormData();
+        form.append("edit", JSON.stringify(payload));
+        if (insertEnabled && insertFile.files[0]) form.append("insert_file", insertFile.files[0]);
+        if (lowerEnabled && lowerFile.files[0]) form.append("lower_file", lowerFile.files[0]);
+        await api(`/api/clips/${clip.id}/composition`, { method: "POST", body: form });
+      } else {
+        await api(`/api/clips/${clip.id}/rerender`, { method: "POST", body: JSON.stringify(payload) });
+      }
       closeModal();
       toast("Клип перерендеривается");
       await loadDetail(true);

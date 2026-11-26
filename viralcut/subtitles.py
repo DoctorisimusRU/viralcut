@@ -310,7 +310,7 @@ def _plain(token: str) -> str:
 
 
 def to_srt(words: List[Dict[str, Any]], start: float, end: float,
-           max_words: int = 6) -> str:
+           max_words: int = 6, *, break_at: Optional[float] = None) -> str:
     """SRT для тех, кто монтирует сам: слова собираются в короткие реплики."""
     def stamp(seconds: float) -> str:
         total = max(0, round((float(seconds) - start) * 1000))
@@ -324,6 +324,10 @@ def to_srt(words: List[Dict[str, Any]], start: float, end: float,
     for w in words or []:
         if float(w.get("end", 0)) <= start or float(w.get("start", 0)) >= end:
             continue
+        if (break_at is not None and current
+                and float(current[-1]["start"]) < break_at <= float(w["start"])):
+            cues.append(current)
+            current = []
         current.append(w)
         text = " ".join(x["word"] for x in current)
         if len(current) >= max_words or text.rstrip().endswith((".", "!", "?", "…")):

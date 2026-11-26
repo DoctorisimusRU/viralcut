@@ -12,7 +12,8 @@ from typing import Any, Dict, List, Optional
 from fastapi import FastAPI, Form, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
+from starlette.concurrency import run_in_threadpool
 
 from . import (agent, ai, assistant, cpu_limit, custom_fonts, db, gpu_pref,
                jobs, pipeline, render, resources, settings as app_settings,
@@ -109,9 +110,26 @@ class ClipEdit(BaseModel):
     cut_pauses: Optional[bool] = None
 
 
+class InsertEdit(BaseModel):
+    at: float = Field(ge=0, allow_inf_nan=False)
+    start: float = Field(ge=0, allow_inf_nan=False)
+    end: float = Field(gt=0, allow_inf_nan=False)
+
+
+class LowerEdit(BaseModel):
+    percent: int = Field(ge=20, le=60)
+
+
+class CompositionEdit(ClipEdit):
+    insert: Optional[InsertEdit] = None
+    lower: Optional[LowerEdit] = None
+
+
 # Лимиты загрузки: интерфейс проверяет 4 ГБ, но сервер обязан проверять сам.
-ALLOWED_UPLOAD_SUFFIXES = {
+VIDEO_UPLOAD_SUFFIXES = {
     ".mp4", ".mov", ".mkv", ".webm", ".m4v", ".avi", ".ts", ".mts", ".m2ts",
+}
+ALLOWED_UPLOAD_SUFFIXES = VIDEO_UPLOAD_SUFFIXES | {
     ".mp3", ".m4a", ".wav", ".aac", ".ogg", ".flac",
 }
 MAX_UPLOAD_BYTES = int(float(os.environ.get("VIRALCUT_MAX_UPLOAD_GB", "4")) * 1024 ** 3)
@@ -860,6 +878,13 @@ def project_pip_apply(pid: str) -> Dict[str, Any]:
 
 @app.post("/api/clips/{cid}/rerender")
 def clip_rerender(cid: str, body: ClipEdit) -> Dict[str, Any]:
+    clip, payload = _rerender_edit(cid, body)
+    if not jobs.submit_rerender(cid, payload):
+        raise HTTPException(409, "Клип уже пересобирается")
+    return {"ok": True, "clip": db.get_clip(cid)}
+
+
+def _rerender_edit(cid: str, body: ClipEdit) -> tuple[Dict[str, Any], Dict[str, Any]]:
     clip = db.get_clip(cid)
     if not clip:
         raise HTTPException(404, "Клип не найден")
@@ -871,9 +896,74 @@ def clip_rerender(cid: str, body: ClipEdit) -> Dict[str, Any]:
         recorded = float((project.get("meta") or {}).get("live_duration") or 0)
         if body.end and recorded and body.end > recorded + 0.5:
             raise HTTPException(400, "Конец клипа выходит за пределы записанной части эфира")
-    payload = _clean_clip_edit(body)
-    if not jobs.submit_rerender(cid, payload):
-        raise HTTPException(409, "Клип уже пересобирается")
+    return clip, _clean_clip_edit(body)
+
+
+async def _save_composition_video(file: UploadFile, target: Path) -> Dict[str, Any]:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    written = 0
+    with target.open("xb") as destination:
+        while chunk := await file.read(1024 * 1024):
+            written += len(chunk)
+            if written > MAX_UPLOAD_BYTES:
+                raise HTTPException(413, "Дополнительное видео превышает лимит загрузки")
+            destination.write(chunk)
+    try:
+        info = await run_in_threadpool(utils.probe, target)
+    except utils.MediaError:
+        raise HTTPException(400, "Дополнительный файл не удалось прочитать как видео") from None
+    if info["duration"] < 0.1:
+        raise HTTPException(400, "Дополнительное видео должно длиться хотя бы 0,1 с")
+    return {"file": target.name, "name": file.filename, "duration": info["duration"],
+            "has_audio": info["has_audio"]}
+
+
+@app.post("/api/clips/{cid}/composition")
+async def clip_composition(cid: str, edit: str = Form(...),
+                           insert_file: Optional[UploadFile] = File(None),
+                           lower_file: Optional[UploadFile] = File(None)) -> Dict[str, Any]:
+    try:
+        body = CompositionEdit.model_validate_json(edit)
+    except ValidationError:
+        raise HTTPException(400, "Проверьте время вставки и размер нижней области") from None
+    clip, payload = _rerender_edit(cid, ClipEdit.model_validate(body.model_dump(exclude={"insert", "lower"})))
+    settings = clip["settings"]
+    if settings.get("segments"):
+        raise HTTPException(400, "Для монтажа откройте клип из полностью загруженного видео")
+    asset_dir = PROJECTS_DIR / clip["project_id"] / "composition" / cid
+    uploads: List[Path] = []
+    try:
+        for role, config, file in (("insert", body.insert, insert_file), ("lower", body.lower, lower_file)):
+            payload[f"composition_{role}"] = None
+            if config is None:
+                continue
+            media = settings.get(f"composition_{role}")
+            if file is not None:
+                suffix = Path(file.filename or "").suffix.lower()
+                if suffix not in VIDEO_UPLOAD_SUFFIXES:
+                    raise HTTPException(400, "Выберите видеофайл поддерживаемого формата")
+                target = asset_dir / f"{uuid.uuid4().hex}{suffix}"
+                uploads.append(target)
+                media = await _save_composition_video(file, target)
+            if not media or not (asset_dir / media["file"]).is_file():
+                raise HTTPException(400, "Выберите файл для вставки или нижней области")
+            payload[f"composition_{role}"] = {**media, **config.model_dump()}
+
+        insert = payload["composition_insert"]
+        if insert:
+            clip_length = payload.get("end", clip["end"]) - payload.get("start", clip["start"])
+            if (insert["end"] - insert["start"] < 0.099 or insert["end"] > insert["duration"]
+                    or insert["at"] > clip_length):
+                raise HTTPException(400, "Укажите отрезок от 0,1 с внутри файла и точку внутри клипа")
+        if not jobs.submit_rerender(cid, payload, cleanup_on_error=uploads):
+            raise HTTPException(409, "Клип уже пересобирается")
+    except BaseException:
+        for target in uploads:
+            try:
+                target.unlink(missing_ok=True)
+            except OSError as exc:
+                print(f"[render] не удалось удалить {target.name}: {exc}", file=sys.stderr)
+        raise
     return {"ok": True, "clip": db.get_clip(cid)}
 
 

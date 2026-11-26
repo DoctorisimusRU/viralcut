@@ -113,7 +113,7 @@ def submit_process(pid: str) -> None:
     _guarded(pid, lambda: pipeline.process_project(pid))
 
 
-def submit_rerender(clip_id: str, payload: Dict[str, Any]) -> bool:
+def submit_rerender(clip_id: str, payload: Dict[str, Any], *, cleanup_on_error=()) -> bool:
     with _lock:
         if clip_id in _clip_running:
             return False
@@ -128,6 +128,11 @@ def submit_rerender(clip_id: str, payload: Dict[str, Any]) -> bool:
             with _clip_gate:
                 pipeline.rerender_clip(clip_id, payload)
         except Exception as exc:  # noqa: BLE001
+            for path in cleanup_on_error:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError as cleanup_error:
+                    print(f"[render] не удалось удалить {path.name}: {cleanup_error}", file=sys.stderr)
             previous_ready = (previous["status"] == "ready" and previous.get("path")
                               and Path(previous["path"]).is_file())
             db.update_clip(clip_id, status="ready" if previous_ready else "error", error=str(exc)[:500])

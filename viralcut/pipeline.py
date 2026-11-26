@@ -13,7 +13,7 @@ import traceback
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from . import analyze, db, downloader, reframe, render, subtitles, transcribe, utils
+from . import analyze, clip_composition, db, downloader, reframe, render, subtitles, transcribe, utils
 from .errors import Cancelled
 from .config import PROJECTS_DIR
 
@@ -785,7 +785,21 @@ def clip_srt(clip: Dict[str, Any]) -> str:
                 spans = _pause_spans(Path(source), float(clip["start"]), float(clip["end"]))
             if not spans or (output_length and abs(_subtitle_timeline(clip, spans)[2] - output_length) > 0.15):
                 raise ValueError("Пересоберите клип, чтобы восстановить точный тайминг SRT.")
-    return subtitles.to_srt(*_subtitle_timeline(clip, spans or []))
+    words, start, end = _subtitle_timeline(clip, spans or [])
+    timing = settings.get("composition_timing")
+    if not timing:
+        return subtitles.to_srt(words, start, end)
+
+    at = start + timing["at"]
+    duration = timing["duration"]
+    shifted = []
+    for word in words:
+        word_start, word_end = float(word["start"]), float(word["end"])
+        if word_start < at:
+            shifted.append({**word, "end": min(word_end, at)})
+        else:
+            shifted.append({**word, "start": word_start + duration, "end": word_end + duration})
+    return subtitles.to_srt(shifted, start, end + duration, break_at=at + duration)
 
 
 def _render_one(source: Path, workdir: Path, clip: Dict[str, Any],
@@ -806,6 +820,12 @@ def _render_one(source: Path, workdir: Path, clip: Dict[str, Any],
     if settings.get("cut_pauses") and not settings.get("segments"):
         spans = _pause_spans(source, float(clip["start"]), float(clip["end"]), audio_track=audio_track)
     words, sub_start, sub_end = _subtitle_timeline(clip, spans)
+    insert = settings.get("composition_insert")
+    lower = settings.get("composition_lower")
+    aspect = settings.get("aspect", "9:16")
+    canvas = render.ASPECTS.get(aspect, render.ASPECTS["9:16"])
+    frame_size = clip_composition.split_size(*canvas, lower["percent"]) if lower else None
+    asset_dir = workdir / "composition" / clip["id"]
 
     out_path = out_dir / f"clip_{clip['idx'] + 1:02d}.mp4"
     crop_path = None
@@ -813,7 +833,8 @@ def _render_one(source: Path, workdir: Path, clip: Dict[str, Any],
     if mode == "auto":
         try:
             crop_path = reframe.build_crop_path(
-                source, clip["start"], clip["end"], aspect=settings.get("aspect", "9:16"))
+                source, clip["start"], clip["end"],
+                aspect=f"{frame_size[0]}:{frame_size[1]}" if frame_size else aspect)
             if crop_path and spans:
                 crop_path = reframe.remap_crop_path(crop_path, spans, float(clip["start"]))
         except Exception:
@@ -845,13 +866,18 @@ def _render_one(source: Path, workdir: Path, clip: Dict[str, Any],
             ass_path.write_text(text, encoding="utf-8")
 
         encoded = staged / out_path.name
+        base = staged / "base.mp4" if insert or lower else encoded
         render.render_clip(
-            source, clip["start"], clip["end"], encoded, ass_path=ass_path,
-            aspect=settings.get("aspect", "9:16"), mode=mode,
+            source, clip["start"], clip["end"], base, ass_path=ass_path,
+            aspect=aspect, mode=mode,
             focus_x=float(settings.get("focus_x", 0.5)), on_progress=on_progress,
             crop_path=crop_path, pip=pip_options(opts or {}),
-            audio_track=audio_track, spans=spans or None,
+            audio_track=audio_track, spans=spans or None, frame_size=frame_size,
         )
+        timing = None
+        if insert or lower:
+            timing = clip_composition.compose(base, encoded, asset_dir, insert, lower,
+                                              canvas, sub_end - sub_start)
 
         thumb = preview = None
         try:
@@ -879,6 +905,9 @@ def _render_one(source: Path, workdir: Path, clip: Dict[str, Any],
     rendered_settings = {
         **(clip.get("settings") or {}), **settings,
         "audio_track": audio_track,
+        "composition_timing": timing,
+        "composition_duration": (round((sub_end - sub_start) * 30) / 30
+                                 + (timing["duration"] if timing else 0)) if insert or lower else None,
         "rendered_spans": [
             {**span, "start": round(span["start"] + timeline_offset, 3),
              "end": round(span["end"] + timeline_offset, 3)}
@@ -887,6 +916,14 @@ def _render_one(source: Path, workdir: Path, clip: Dict[str, Any],
     }
     db.update_clip(clip["id"], **(clip_updates or {}), settings=rendered_settings,
                    status="ready", path=str(out_path), thumb=current_thumb, error=None)
+    for role in ("composition_insert", "composition_lower"):
+        previous = (clip.get("settings") or {}).get(role)
+        current = settings.get(role)
+        if previous and (not current or previous["file"] != current["file"]):
+            try:
+                (asset_dir / previous["file"]).unlink(missing_ok=True)
+            except OSError as exc:
+                print(f"[render] не удалось удалить старое видео: {exc}", file=sys.stderr)
 
 
 def rerender_clip(clip_id: str, payload: Dict[str, Any],
@@ -907,6 +944,9 @@ def rerender_clip(clip_id: str, payload: Dict[str, Any],
     for key in ("aspect", "mode", "subtitles", "accent", "uppercase", "show_hook", "focus_x",
                 "sub_size", "sub_font", "sub_position", "sub_offset", "sub_speed", "cut_pauses"):
         if key in payload and payload[key] is not None:
+            settings[key] = payload[key]
+    for key in ("composition_insert", "composition_lower"):
+        if key in payload:
             settings[key] = payload[key]
     start = float(payload.get("start", clip["start"]))
     end = float(payload.get("end", clip["end"]))
